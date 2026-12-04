@@ -1,6 +1,6 @@
 # sqlcipher-go
 
-A pure Go implementation of SQLCipher, providing transparent AES-256 encryption for SQLite databases. Zero CGO dependencies, enabling full binary protection with tools like ArmoredShield.
+A pure Go implementation of SQLCipher-compatible encryption for SQLite databases. Zero CGO dependencies.
 
 ## Features
 
@@ -43,6 +43,21 @@ func main() {
     var name string
     db.QueryRow("SELECT name FROM users WHERE id = 1").Scan(&name)
     // name = "Alice"
+}
+```
+
+### DSN-style (go-sqlcipher compatible)
+
+```go
+import (
+    "database/sql"
+    _ "github.com/Armored-Gate/sqlcipher-go"
+)
+
+func main() {
+    // Registers as "sqlite3" driver with _pragma_key support
+    db, err := sql.Open("sqlite3", "secure.db?_pragma_key=my-secret")
+    // ...
 }
 ```
 
@@ -105,7 +120,6 @@ err := db.ChangePassphrase("new-secret")
 | Feature | go-sqlcipher | sqlcipher-go |
 |---------|-------------|--------------|
 | CGO required | Yes | No |
-| ArmoredShield compatible | Partial (45/100) | Full (100/100) |
 | Cross-compile | Difficult | Easy |
 | Static binary | Requires setup | Works out of the box |
 | Encryption | SQLCipher (C) | Native Go |
@@ -117,7 +131,3 @@ MIT License — see [LICENSE](LICENSE) for details.
 ## Contributing
 
 Contributions are welcome! Please open an issue or submit a pull request.
-
-## Credits
-
-Built by [ArmoredGate](https://armoredgate.com) as part of the ArmoredShield binary protection ecosystem.
