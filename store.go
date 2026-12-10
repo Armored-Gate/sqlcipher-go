@@ -169,6 +169,10 @@ func (s *store) release() error {
 	}
 	s.anchor = nil
 	s.mu.Unlock()
+	if err != nil {
+		// Callers often ignore Close errors; this one means lost changes.
+		fmt.Fprintf(os.Stderr, "sqlcipher: final write-back of %s failed, changes since the last write-back are lost: %v\n", s.path, err)
+	}
 
 	registryMu.Lock()
 	delete(registry, s.path)
