@@ -521,3 +521,127 @@ func TestOpensLegacyFile(t *testing.T) {
 		t.Fatal("legacy file opened with wrong key")
 	}
 }
+
+// TestStoresNeverShared: two databases get different in-memory names, the
+// same file with a different key is refused without creating a store, and
+// the driver path with a different key is refused as well.
+func TestStoresNeverShared(t *testing.T) {
+	dir := t.TempDir()
+	pa, pb := filepath.Join(dir, "a.db"), filepath.Join(dir, "b.db")
+	a, err := Open(pa, "key-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	b, err := Open(pb, "key-b")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	if a.conn.s == b.conn.s || a.conn.s.memURI == b.conn.s.memURI {
+		t.Fatalf("two databases share an in-memory store: %q", a.conn.s.memURI)
+	}
+	a.Exec("CREATE TABLE only_in_a (x)")
+	var n int
+	b.QueryRow("SELECT count(*) FROM sqlite_master WHERE name='only_in_a'").Scan(&n)
+	if n != 0 {
+		t.Fatal("table created in a is visible in b")
+	}
+
+	registryMu.Lock()
+	before := len(registry)
+	registryMu.Unlock()
+	if _, err := Open(pa, "key-b"); !errors.Is(err, ErrKeyMismatch) {
+		t.Fatalf("Open with another key: got %v, want ErrKeyMismatch", err)
+	}
+	drv, _ := sql.Open("sqlite3", pa+"?_pragma_key=key-b")
+	if err := drv.Ping(); !errors.Is(err, ErrKeyMismatch) {
+		t.Fatalf("driver with another key: got %v, want ErrKeyMismatch", err)
+	}
+	drv.Close()
+	registryMu.Lock()
+	after := len(registry)
+	registryMu.Unlock()
+	if after != before {
+		t.Fatalf("a refused open changed the registry: %d -> %d stores", before, after)
+	}
+	if a.conn.s.refs != 1 {
+		t.Fatalf("refused opens took references: refs=%d", a.conn.s.refs)
+	}
+}
+
+// TestKillBeforeSyncKeepsPreviousFile: with periodic write-back off, a child
+// syncs N rows, then writes many more without syncing and is killed. The file
+// must still be the synced one: readable, exactly N rows, no temp files.
+func TestKillBeforeSyncKeepsPreviousFile(t *testing.T) {
+	if os.Getenv("SQLCIPHER_CRASH_CHILD") != "" {
+		t.Skip("child")
+	}
+	dir := t.TempDir()
+	p := filepath.Join(dir, "presync.db")
+	cmd := exec.Command(os.Args[0], "-test.run=^TestUnsyncedChild$", "-test.v")
+	cmd.Env = append(os.Environ(), "SQLCIPHER_UNSYNCED_CHILD="+p)
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd.Stderr = os.Stderr
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	var synced, unsynced int
+	sc := bufio.NewScanner(out)
+	for sc.Scan() {
+		f := strings.Fields(sc.Text())
+		if len(f) == 2 && f[0] == "SYNCED" {
+			synced, _ = strconv.Atoi(f[1])
+		}
+		if len(f) == 2 && f[0] == "UNSYNCED" {
+			unsynced, _ = strconv.Atoi(f[1])
+			if unsynced >= 500 {
+				cmd.Process.Signal(syscall.SIGKILL)
+				break
+			}
+		}
+	}
+	cmd.Wait()
+	if synced == 0 || unsynced < 500 {
+		t.Fatalf("child did not get far enough: synced=%d unsynced=%d", synced, unsynced)
+	}
+	assertEncryptedOnDisk(t, p)
+	if n := countRowsOnDisk(t, p, "presync-key"); n != synced {
+		t.Fatalf("%d rows on disk, want exactly the %d synced (unsynced %d)", n, synced, unsynced)
+	}
+	if es := dirEntries(t, dir); len(es) != 1 {
+		t.Fatalf("directory holds %v", es)
+	}
+	t.Logf("synced %d, killed after %d unsynced rows; file has %d rows", synced, unsynced, synced)
+}
+
+func TestUnsyncedChild(t *testing.T) {
+	p := os.Getenv("SQLCIPHER_UNSYNCED_CHILD")
+	if p == "" {
+		t.Skip("only run as a child")
+	}
+	FlushInterval = 0 // no periodic write-back: only Sync writes
+	db, err := Open(p, "presync-key")
+	if err != nil {
+		t.Fatal(err)
+	}
+	db.Exec("CREATE TABLE t (i INTEGER, v TEXT)")
+	for i := 0; i < 100; i++ {
+		db.Exec("INSERT INTO t VALUES (?, ?)", i, plaintextMarker)
+	}
+	if err := db.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	fmt.Println("SYNCED 100")
+	for i := 1; ; i++ {
+		if _, err := db.Exec("INSERT INTO t VALUES (?, ?)", -i, plaintextMarker); err != nil {
+			t.Fatal(err)
+		}
+		if i%50 == 0 {
+			fmt.Printf("UNSYNCED %d\n", i)
+		}
+	}
+}

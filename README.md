@@ -76,9 +76,13 @@ func main() {
    with a fresh random IV per page into a temporary file in the same directory
    (mode 0600, then the existing file's mode), fsynced and renamed over the file,
    then the directory is fsynced. This happens on `Sync()`, every `FlushInterval`
-   (default 2 s) when something changed, and when the last user closes it. A
-   crash loses at most the changes since the last write-back, and never leaves a
-   partly written file.
+   (default 2 s) when something changed, and when the last user closes it.
+
+Durability, stated plainly: everything committed before a `Sync()` returns is on
+disk. If the process is killed, the encrypted file is the one from the last
+completed write-back, intact (never partly written); changes after it are lost.
+With the default `FlushInterval` that is at most about 2 s of changes; with
+`FlushInterval = 0` it is everything since the last `Sync()` or `Close()`.
 
 Limits and notes:
 
