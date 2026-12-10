@@ -63,11 +63,36 @@ func main() {
 
 ## How It Works
 
-1. **On Open**: The encrypted database is decrypted to a temporary file
-2. **During Use**: SQLite operates on the unencrypted temp file
-3. **On Close/Sync**: Changes are encrypted back to the main file
+1. **On first open in a process**: the file is read and decrypted in memory, then
+   loaded into SQLite's in-memory VFS (`memdb`) under a random shared name. The
+   decrypted database is never written to a filesystem: no temp file, no journal
+   (memdb keeps its journal in memory and treats `journal_mode=WAL` as memory),
+   and `temp_store=memory` keeps sorts and temp tables in memory too.
+2. **During use**: every connection of every pool that opens the same file in the
+   process (through `Open` or the `sqlite3`/`sqlcipher` drivers) attaches to that
+   one in-memory database, so all of them see one consistent state and SQLite's
+   own locking applies (`busy_timeout`, write transactions `BEGIN IMMEDIATE`).
+3. **Write-back**: the in-memory database is copied under a read lock, encrypted
+   with a fresh random IV per page into a temporary file in the same directory
+   (mode 0600, then the existing file's mode), fsynced and renamed over the file,
+   then the directory is fsynced. This happens on `Sync()`, every `FlushInterval`
+   (default 2 s) when something changed, and when the last user closes it. A
+   crash loses at most the changes since the last write-back, and never leaves a
+   partly written file.
 
-This approach provides full SQLite compatibility while keeping the data encrypted at rest.
+Limits and notes:
+
+- The decrypted database must fit in memory, and SQLite's memdb caps it at
+  1 GiB (`MaxDatabaseSize`).
+- Opening a file that is already open in the process with a different key
+  returns `ErrKeyMismatch`.
+- Two *processes* that open the same file each hold their own copy; the last one
+  to write back wins. Do not open one file from two processes at once.
+- `memfd_create` was considered and rejected: SQLite resolves symlinks in
+  database paths, so `/proc/self/fd/N` becomes `/memfd:... (deleted)` and cannot
+  be opened.
+- The file format is this library's own (below); it is not readable by
+  SQLCipher (C) or go-sqlcipher, and vice versa.
 
 ### File Format
 
@@ -85,7 +110,7 @@ Each encrypted page:
 ## Security
 
 - **Key Derivation**: PBKDF2-SHA512 with 256,000 iterations
-- **Encryption**: AES-256-CBC with per-page IV
+- **Encryption**: AES-256-CBC with a fresh random IV for every page write
 - **Integrity**: HMAC-SHA512 on each page (IV + ciphertext)
 - **Salt**: Random 16-byte salt stored at file start
 

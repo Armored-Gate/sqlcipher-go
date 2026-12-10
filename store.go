@@ -1,7 +1,6 @@
 package sqlcipher
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"crypto/rand"
@@ -14,6 +13,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"syscall"
@@ -33,6 +33,11 @@ var FlushInterval = 2 * time.Second
 // DefaultBusyTimeout is how long a connection waits for a lock held by
 // another connection of the same database before failing with SQLITE_BUSY.
 var DefaultBusyTimeout = 10 * time.Second
+
+// MaxDatabaseSize is the largest decrypted database the in-memory engine
+// holds (SQLite's SQLITE_MEMDB_DEFAULT_MAXSIZE, 1 GiB). Writes beyond it fail
+// with SQLITE_FULL.
+const MaxDatabaseSize = 1 << 30
 
 // ErrKeyMismatch is returned when a database already open in this process
 // is opened again with a different key or page size.
@@ -215,6 +220,9 @@ func loadStore(path, passphrase string, fp [32]byte, pageSize int, busy time.Dur
 		return nil, err
 	}
 	defer wipe(image)
+	if len(image) > MaxDatabaseSize {
+		return nil, fmt.Errorf("sqlcipher: %s is %d bytes decrypted; the in-memory engine holds at most %d", path, len(image), MaxDatabaseSize)
+	}
 
 	anchor, err := openMem(s.memURI)
 	if err != nil {
@@ -333,29 +341,11 @@ func (s *store) writeEncrypted(image []byte, pc *crypto.PageCrypto, salt []byte)
 		}
 	}()
 
-	w := bufio.NewWriterSize(tmp, 1<<20)
-	if err = crypto.WriteHeader(w, salt); err != nil {
+	out, err := encryptImage(image, pc, salt, s.pageSize)
+	if err != nil {
 		return err
 	}
-	ps := s.pageSize
-	var pad []byte
-	for off, pg := 0, uint32(1); off < len(image); off, pg = off+ps, pg+1 {
-		chunk := image[off:min(off+ps, len(image))]
-		if len(chunk) < ps {
-			pad = make([]byte, ps)
-			copy(pad, chunk)
-			chunk = pad
-		}
-		enc, err := pc.EncryptPage(pg, chunk)
-		if err != nil {
-			return err
-		}
-		if _, err = w.Write(enc); err != nil {
-			return err
-		}
-	}
-	wipe(pad)
-	if err = w.Flush(); err != nil {
+	if _, err = tmp.Write(out); err != nil {
 		return err
 	}
 	if err = tmp.Sync(); err != nil {
@@ -381,6 +371,53 @@ func (s *store) writeEncrypted(image []byte, pc *crypto.PageCrypto, salt []byte)
 		d.Close()
 	}
 	return nil
+}
+
+// encryptImage returns the salt header followed by every page of image
+// encrypted, using all CPUs. A short last page is zero-padded.
+func encryptImage(image []byte, pc *crypto.PageCrypto, salt []byte, ps int) ([]byte, error) {
+	var hdr bytes.Buffer
+	if err := crypto.WriteHeader(&hdr, salt); err != nil {
+		return nil, err
+	}
+	n := (len(image) + ps - 1) / ps
+	es := pc.EncryptedSize()
+	out := make([]byte, hdr.Len()+n*es)
+	copy(out, hdr.Bytes())
+	body := out[hdr.Len():]
+
+	workers := min(runtime.GOMAXPROCS(0), max(1, n/64))
+	var wg sync.WaitGroup
+	errs := make([]error, workers)
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func(w int) {
+			defer wg.Done()
+			var pad []byte
+			for i := w; i < n; i += workers {
+				chunk := image[i*ps : min((i+1)*ps, len(image))]
+				if len(chunk) < ps {
+					pad = make([]byte, ps)
+					copy(pad, chunk)
+					chunk = pad
+				}
+				enc, err := pc.EncryptPage(uint32(i+1), chunk)
+				if err != nil {
+					errs[w] = err
+					return
+				}
+				copy(body[i*es:], enc)
+			}
+			wipe(pad)
+		}(w)
+	}
+	wg.Wait()
+	for _, err := range errs {
+		if err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
 }
 
 // flush writes the database back if it changed since the last write, or
