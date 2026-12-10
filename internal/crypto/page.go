@@ -11,9 +11,7 @@ import (
 	"crypto/cipher"
 	"crypto/hmac"
 	"crypto/rand"
-	"crypto/sha256"
 	"crypto/sha512"
-	"encoding/binary"
 	"errors"
 	"fmt"
 
@@ -22,22 +20,22 @@ import (
 
 const (
 	// SQLCipher default settings (version 4)
-	DefaultPageSize    = 4096  // SQLite page size (plaintext)
-	DefaultKDFIter     = 256000 // PBKDF2 iterations
-	DefaultKDFAlgo     = "sha512"
-	DefaultHMACAlgo    = "sha512"
-	SaltSize           = 16
-	KeySize            = 32 // AES-256
-	IVSize             = 16 // AES block size
-	HMACSize           = 64 // SHA-512
-	OverheadSize       = IVSize + HMACSize // 80 bytes added per page
+	DefaultPageSize = 4096   // SQLite page size (plaintext)
+	DefaultKDFIter  = 256000 // PBKDF2 iterations
+	DefaultKDFAlgo  = "sha512"
+	DefaultHMACAlgo = "sha512"
+	SaltSize        = 16
+	KeySize         = 32                // AES-256
+	IVSize          = 16                // AES block size
+	HMACSize        = 64                // SHA-512
+	OverheadSize    = IVSize + HMACSize // 80 bytes added per page
 )
 
 // PageCrypto handles encryption/decryption of SQLite pages.
 type PageCrypto struct {
-	encKey       []byte // AES-256 encryption key
-	hmacKey      []byte // HMAC key
-	plaintextSize int   // SQLite page size (e.g., 4096)
+	encKey        []byte // AES-256 encryption key
+	hmacKey       []byte // HMAC key
+	plaintextSize int    // SQLite page size (e.g., 4096)
 }
 
 // DeriveKeys derives encryption and HMAC keys from a passphrase and salt
@@ -85,17 +83,13 @@ func (pc *PageCrypto) EncryptPage(pageNum uint32, plaintext []byte) ([]byte, err
 		return nil, err
 	}
 
-	// Generate IV: random for page 1, derived from page number for others
+	// Fresh random IV for every page write. (Earlier versions derived the IV
+	// of pages 2..n from the page number alone, so two versions of a file
+	// revealed which leading blocks of each page were unchanged. Decryption
+	// reads the IV stored with the page, so files of either kind open.)
 	iv := make([]byte, IVSize)
-	if pageNum == 1 {
-		if _, err := rand.Read(iv); err != nil {
-			return nil, err
-		}
-	} else {
-		// Derive IV from page number for deterministic encryption
-		binary.LittleEndian.PutUint32(iv, pageNum)
-		h := sha256.Sum256(iv)
-		copy(iv, h[:IVSize])
+	if _, err := rand.Read(iv); err != nil {
+		return nil, err
 	}
 
 	// Encrypt with CBC
